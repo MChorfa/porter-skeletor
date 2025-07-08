@@ -104,6 +104,26 @@ func buildCreateCommand() *cobra.Command {
 		Use:   "create",
 		Short: "Create a new Porter mixin",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Validate all inputs for security
+			if err := ValidateTemplateURL(templateUrl); err != nil {
+				return fmt.Errorf("invalid template URL: %w", err)
+			}
+			if err := ValidateTemplatePath(templateDir); err != nil {
+				return fmt.Errorf("invalid template directory: %w", err)
+			}
+			if err := ValidateOutputPath(outputDir); err != nil {
+				return fmt.Errorf("invalid output directory: %w", err)
+			}
+			if err := ValidateMixinName(name); err != nil {
+				return fmt.Errorf("invalid mixin name: %w", err)
+			}
+			if err := ValidateAuthorName(author); err != nil {
+				return fmt.Errorf("invalid author name: %w", err)
+			}
+			if err := ValidateModulePath(modulePath); err != nil {
+				return fmt.Errorf("invalid module path: %w", err)
+			}
+
 			// Determine the template source (embed, url, local dir)
 			tmplFS, rootDirForWalk, cleanupDir, err := getTemplateSource(templateUrl, templateDir)
 			if err != nil {
@@ -231,14 +251,14 @@ func getTemplateSource(templateUrl, templateDir string) (fs.FS, string, string, 
 	}
 
 	if templateUrl != "" {
-		tempDir, err := os.MkdirTemp("", "porter-template-*")
+		tempDir, err := os.MkdirTemp("", pkg.TempDirPrefix)
 		if err != nil {
 			return nil, "", "", fmt.Errorf("failed to create temp directory: %w", err)
 		}
 
 		fmt.Printf("Fetching template from %s...\n", templateUrl)
-		// #nosec G204 -- URL is from user flag, tempDir is generated, command is allow-listed
-		cmd := createCommand("git", "clone", "--depth=1", templateUrl, tempDir)
+		// Use secure command creation to prevent injection attacks
+		cmd := createCommand("git", "clone", "--depth="+pkg.GitCloneDepth, templateUrl, tempDir)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
@@ -364,12 +384,18 @@ func createMixin(data map[string]interface{}, tmplFS fs.FS, templateRoot, output
 	if dryRun {
 		fmt.Println("[Dry Run] Simulating file generation...")
 	} else {
-		// Use 0750 permission as recommended by gosec G301
-		if err := os.MkdirAll(outputDir, 0750); err != nil {
+		// Use secure permissions as defined in security constants
+		if err := os.MkdirAll(outputDir, pkg.SecureDirPerm); err != nil {
 			return fmt.Errorf("failed to create output directory %s: %w", outputDir, err)
 		}
 		fmt.Println("Generating mixin files...")
 	}
+
+	// Create reusable processors
+	pathCalc := NewPathCalculator(templateRoot, config.Ignore)
+	pathResolver := NewConditionalPathResolver(tmplFS, templateRoot, config.ConditionalPaths)
+	destProcessor := NewDestPathProcessor(outputDir)
+	contentProcessor := NewTemplateContentProcessor(funcMap)
 
 	err := fs.WalkDir(tmplFS, templateRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -377,7 +403,7 @@ func createMixin(data map[string]interface{}, tmplFS fs.FS, templateRoot, output
 		}
 
 		// Calculate destination path and check if the file/dir should be skipped
-		destRelPath, skip := calculateDestPath(path, templateRoot, config.Ignore)
+		destRelPath, skip := pathCalc.CalculateDestPath(path)
 		if skip {
 			// Special case: if this is the template root directory itself, don't return fs.SkipDir
 			// because that would skip the entire tree. Just continue to the next iteration.
@@ -391,7 +417,7 @@ func createMixin(data map[string]interface{}, tmplFS fs.FS, templateRoot, output
 		}
 
 		// Determine the actual source path and file info, handling conditional logic
-		sourcePath, info, skip, err := determineSourcePath(tmplFS, path, destRelPath, templateRoot, config.ConditionalPaths, data)
+		sourcePath, info, skip, err := pathResolver.ResolveSourcePath(path, destRelPath, data)
 		if err != nil {
 			return err // Propagate errors from conditional path processing
 		}
@@ -403,7 +429,7 @@ func createMixin(data map[string]interface{}, tmplFS fs.FS, templateRoot, output
 		}
 
 		// Process the final destination path using template data
-		finalDestPath, err := processDestPath(destRelPath, outputDir, data)
+		finalDestPath, err := destProcessor.ProcessDestPath(destRelPath, data)
 		if err != nil {
 			return err
 		}
@@ -429,7 +455,7 @@ func createMixin(data map[string]interface{}, tmplFS fs.FS, templateRoot, output
 		if info.IsDir() {
 			return processDirectory(finalDestPath, info)
 		} else {
-			return processTemplateFile(tmplFS, sourcePath, finalDestPath, info, data)
+			return processTemplateFileRefactored(tmplFS, sourcePath, finalDestPath, info, data, contentProcessor)
 		}
 	})
 
@@ -446,160 +472,36 @@ func createMixin(data map[string]interface{}, tmplFS fs.FS, templateRoot, output
 	return nil
 }
 
-// calculateDestPath determines the relative destination path and if it should be skipped.
-func calculateDestPath(originalPath, templateRoot string, ignorePatterns []string) (destRelPath string, skip bool) {
-	// Calculate path relative to the template structure's root
-	destRelPath = originalPath
-	if templateRoot != "." && strings.HasPrefix(originalPath, templateRoot+"/") {
-		destRelPath = strings.TrimPrefix(originalPath, templateRoot+"/")
-	} else if originalPath == templateRoot || originalPath == "." {
-		// Skip the root directory itself (".") or the specified templateRoot
-		return "", true
-	} else {
-		// Path doesn't match expected structure, treat as relative path directly
-		destRelPath = originalPath
-	}
-
-	// Skip template.json (check against original path within FS)
-	if originalPath == filepath.Join(templateRoot, "template.json") {
-		return "", true
-	}
-
-	// Skip .git directory
-	if strings.Contains(originalPath, ".git") {
-		return "", true
-	}
-
-	// Skip ignored files/dirs based on patterns (using original path relative to FS root)
-	for _, pattern := range ignorePatterns {
-		matched, _ := filepath.Match(pattern, originalPath) // Ignore match error for simplicity here
-		if matched {
-			return "", true
-		}
-	}
-
-	return destRelPath, false
-}
-
-// determineSourcePath finds the correct source path and info, handling conditional logic.
-func determineSourcePath(tmplFS fs.FS, originalPath, destRelPath, templateRoot string, conditionalPaths map[string]string, data map[string]interface{}) (sourcePath string, fileInfo fs.FileInfo, skip bool, err error) {
-	sourcePath = originalPath // Default source is the original path walked
-
-	// Get initial FileInfo using the original path
-	var initialFileInfo fs.FileInfo
-	initialFileInfo, err = fs.Stat(tmplFS, sourcePath)
-	if err != nil {
-		err = fmt.Errorf("could not get FileInfo for %s: %w", sourcePath, err)
-		return
-	}
-	fileInfo = initialFileInfo // Use this unless overridden by conditional logic
-
-	// Check conditional paths (key is relative to template structure root, which matches destRelPath)
-	if sourceTemplatePathTmplStr, exists := conditionalPaths[destRelPath]; exists {
-		sourceTemplatePathTmpl, parseErr := template.New("sourcePathCondition").Parse(sourceTemplatePathTmplStr)
-		if parseErr != nil {
-			err = fmt.Errorf("failed to parse conditional source path template for destination %s: %w", destRelPath, parseErr)
-			return
-		}
-
-		var sourcePathBuf bytes.Buffer
-		if execErr := sourceTemplatePathTmpl.Execute(&sourcePathBuf, data); execErr != nil {
-			err = fmt.Errorf("failed to execute conditional source path template for destination %s: %w", destRelPath, execErr)
-			return
-		}
-		evaluatedSourceRelPath := sourcePathBuf.String()
-
-		if evaluatedSourceRelPath == "" {
-			fmt.Printf("  Skipping destination %s (conditional source path evaluated to empty)\n", destRelPath)
-			skip = true
-			return // Return original fileInfo in case caller needs to check IsDir for fs.SkipDir
-		}
-
-		// Construct the actual source path within the FS
-		if templateRoot != "." {
-			sourcePath = filepath.Join(templateRoot, evaluatedSourceRelPath)
-		} else {
-			// When templateRoot is ".", evaluatedSourceRelPath is relative to the embedded root,
-			// but needs to be prefixed with "template/" to match the actual embedded path.
-			// This assumes conditional paths always resolve to something inside "template/".
-			sourcePath = filepath.Join("template", evaluatedSourceRelPath)
-		}
-
-		// Stat the *actual* source path
-		newInfo, statErr := fs.Stat(tmplFS, sourcePath)
-		if statErr != nil {
-			fmt.Printf("  Warning: Conditional source path %s (evaluated from %s) for destination %s does not exist in FS. Skipping.\n", sourcePath, evaluatedSourceRelPath, destRelPath)
-			skip = true
-			err = nil // Treat as skip, not error
-			return    // Return initialFileInfo
-		}
-		fileInfo = newInfo // Update fileInfo ONLY if conditional path is valid
-	}
-	// If no conditional path matched or was processed, fileInfo remains initialFileInfo
-	return
-}
-
-// processDestPath processes the relative destination path with template data.
-func processDestPath(destRelPath, outputDir string, data map[string]interface{}) (string, error) {
-	destPathTemplate, err := template.New("destPath").Parse(destRelPath)
-	if err != nil {
-		return "", fmt.Errorf("failed to parse destination path template for %s: %w", destRelPath, err)
-	}
-	var destPathBuf bytes.Buffer
-	if err := destPathTemplate.Execute(&destPathBuf, data); err != nil {
-		return "", fmt.Errorf("failed to execute destination path template for %s: %w", destRelPath, err)
-	}
-	processedDestRelPath := strings.TrimSuffix(destPathBuf.String(), ".tmpl")
-
-	if processedDestRelPath == "" {
-		fmt.Printf("  Skipping empty destination path derived from %s\n", destRelPath)
-		return "", nil // Return empty string to indicate skip
-	}
-
-	return filepath.Join(outputDir, processedDestRelPath), nil
-}
 
 // processDirectory handles directory creation during mixin generation.
 // Removed dryRun parameter
 func processDirectory(destPath string, info fs.FileInfo) error {
-	// Use 0750 for directories as recommended by gosec G301
-	if err := os.MkdirAll(destPath, 0750); err != nil {
+	// Use secure permissions as defined in security constants
+	if err := os.MkdirAll(destPath, pkg.SecureDirPerm); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", destPath, err)
 	}
 	return nil
 }
 
-// processTemplateFile handles reading, templating, and writing a single file.
-// Removed dryRun parameter
-func processTemplateFile(tmplFS fs.FS, sourcePath, destPath string, info fs.FileInfo, data map[string]interface{}) error {
+// processTemplateFileRefactored handles reading, templating, and writing a single file using refactored components.
+func processTemplateFileRefactored(tmplFS fs.FS, sourcePath, destPath string, info fs.FileInfo, data map[string]interface{}, contentProcessor *TemplateContentProcessor) error {
 	// Read source content
 	content, err := fs.ReadFile(tmplFS, sourcePath)
 	if err != nil {
 		return fmt.Errorf("failed to read source file %s from FS: %w", sourcePath, err)
 	}
 
-	processedContent := string(content)
-	destRelPathForTemplateName := filepath.Base(destPath) // Use filename part for template name
+	destFileName := filepath.Base(destPath) // Use filename part for template name
 
-	// Process as template only if it had .tmpl extension
-	if strings.HasSuffix(sourcePath, ".tmpl") { // Check original source path for .tmpl
-		tmpl, parseErr := template.New(destRelPathForTemplateName).Funcs(funcMap).Parse(string(content))
-		if parseErr != nil {
-			return fmt.Errorf("failed to parse content template for %s (source %s): %w", destRelPathForTemplateName, sourcePath, parseErr)
-		}
-		var templatedContentBuf bytes.Buffer
-		if execErr := tmpl.Execute(&templatedContentBuf, data); execErr != nil {
-			return fmt.Errorf("failed to execute content template for %s (source %s): %w", destRelPathForTemplateName, sourcePath, execErr)
-		}
-		processedContent = templatedContentBuf.String()
-	} // End of if strings.HasSuffix(sourcePath, ".tmpl")
-
-	// Apply Go-specific replacements (use destRelPathForTemplateName which is just the filename)
-	processedContent = applyGoSpecificReplacements(processedContent, destRelPathForTemplateName, data)
+	// Process content through the template processor
+	processedContent, err := contentProcessor.ProcessContent(content, sourcePath, destFileName, data)
+	if err != nil {
+		return err
+	}
 
 	// Write the final content
-	// Use 0600 for files as recommended by gosec G306 (owner rw only)
-	if err := os.WriteFile(destPath, []byte(processedContent), 0600); err != nil {
+	// Use secure permissions as defined in security constants
+	if err := os.WriteFile(destPath, []byte(processedContent), pkg.SecureFilePerm); err != nil {
 		return fmt.Errorf("failed to write file %s: %w", destPath, err)
 	}
 	return nil
@@ -642,22 +544,14 @@ func applyGoSpecificReplacements(content, destRelPath string, data map[string]in
 // runPostGenerationValidation executes validation commands in the output directory.
 func runPostGenerationValidation(outputDir string) error {
 	fmt.Println("\nRunning post-generation validation...")
-	commands := [][]string{
-		{"go", "mod", "tidy"},
-		{"go", "build", "./..."},
-		{"go", "test", "./..."},
-	}
-
-	for _, cmdArgs := range commands {
-		if err := runCommandInDir(outputDir, cmdArgs[0], cmdArgs[1:]...); err != nil {
-			// Log warning but continue validation
-			fmt.Printf("Warning: '%s' failed: %v\n", strings.Join(cmdArgs, " "), err)
-		} else {
-			fmt.Printf("  - %s: OK\n", strings.Join(cmdArgs, " "))
-		}
-	}
+	
+	validationSuite := pkg.CreatePostGenValidationSuite(outputDir)
+	// Don't fail on validation issues for generated code - just report
+	validationSuite.Run()
+	
 	fmt.Println("\nValidation complete.")
-	return nil // Don't return error from validation failures, just warn
+	// Return nil to not fail the generation process, even if validation had issues
+	return nil
 }
 
 // --- Other helper functions (promptString, promptStringWithDefault, capitalize, runCommandInDir, buildTemplateData) remain the same ---
@@ -809,7 +703,7 @@ func buildTemplateData(config *TemplateConfig, name, author, modulePath, outputD
 			data["OutputDir"] = outputDir
 		}
 		if _, exists := data["ModulePath"]; !exists {
-			data["ModulePath"] = fmt.Sprintf("github.com/getporter/%s", mixinName)
+			data["ModulePath"] = pkg.DefaultModulePrefix + mixinName
 		}
 	}
 	for varName, varConfig := range config.Variables {

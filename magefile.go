@@ -9,6 +9,7 @@ import (
 
 	"get.porter.sh/magefiles/mixins"
 	"get.porter.sh/magefiles/releases"
+	"github.com/getporter/skeletor/pkg"
 	"github.com/magefile/mage/mg"
 )
 
@@ -61,38 +62,17 @@ func Test() {
 	mg.SerialDeps(Lint)
 }
 
-// Lint runs linters and vulnerability checks
+// Lint runs linters and vulnerability checks with standardized error handling
 func Lint() {
 	fmt.Println("Running Linters and Security Checks...")
-
-	// Run gosec for security analysis
-	fmt.Println("Running gosec...")
-	gosecCmd := exec.Command("gosec", "./...")
-	gosecCmd.Stdout = os.Stdout
-	gosecCmd.Stderr = os.Stderr
-	if err := gosecCmd.Run(); err != nil {
-		fmt.Printf("gosec failed: %v\n", err)
-		// Decide if this should be a hard failure (os.Exit) or just a warning
+	
+	lintSuite := pkg.CreateLintSuite()
+	if err := lintSuite.RunAndFailOnError(); err != nil {
+		fmt.Printf("Lint failed: %v\n", err)
+		os.Exit(1)
 	}
-
-	// Run govulncheck for vulnerability scanning
-	fmt.Println("Running govulncheck...")
-	vulnCmd := exec.Command("govulncheck", "./...")
-	vulnCmd.Stdout = os.Stdout
-	vulnCmd.Stderr = os.Stderr
-	if err := vulnCmd.Run(); err != nil {
-		fmt.Printf("govulncheck failed: %v\n", err)
-		// Decide if this should be a hard failure (os.Exit) or just a warning
-	}
-
-	// Add golangci-lint if a config exists (optional, depends if generator itself needs linting)
-	// fmt.Println("Running golangci-lint...")
-	// lintCmd := exec.Command("golangci-lint", "run", "./...")
-	// lintCmd.Stdout = os.Stdout
-	// lintCmd.Stderr = os.Stderr
-	// if err := lintCmd.Run(); err != nil {
-	// 	fmt.Printf("golangci-lint failed: %v\n", err)
-	// }
+	
+	fmt.Println("✅ All lint checks completed successfully!")
 }
 
 // Publish the mixin to GitHub

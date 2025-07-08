@@ -9,14 +9,12 @@ import (
 	"strings" // Ensure strings is imported
 
 	"dagger.io/dagger"
+	"github.com/getporter/skeletor/pkg" // Import pkg for constants
 )
 
 // Define constants for Go version and image
 const (
-	goVersion = "1.23" // Keep in sync with go.mod
-	goImage   = "golang:" + goVersion + "-bookworm"
 	mixinName = "skeletor" // Should match the project name or be dynamic if needed
-	// goreleaserVersion constant removed
 )
 
 func main() {
@@ -94,7 +92,7 @@ func ValidateGeneratedMixin(ctx context.Context, client *dagger.Client) error {
 	src := projectSource(client)
 
 	// Container for building the generator
-	builder := client.Container().From(goImage).
+	builder := client.Container().From(pkg.DefaultGoImage).
 		WithMountedCache("/go/pkg/mod", client.CacheVolume("go-mod-builder")). // Separate cache?
 		WithMountedCache("/go/build-cache", client.CacheVolume("go-build-builder")).
 		WithEnvVariable("GOMODCACHE", "/go/pkg/mod").
@@ -114,7 +112,7 @@ func ValidateGeneratedMixin(ctx context.Context, client *dagger.Client) error {
 
 	// Container for running validation on the generated mixin
 	// Needs Go, git, golangci-lint, gosec, govulncheck
-	validator := client.Container().From(goImage).
+	validator := client.Container().From(pkg.DefaultGoImage).
 		WithMountedCache("/go/pkg/mod", client.CacheVolume("go-mod-validator")).
 		WithMountedCache("/go/build-cache", client.CacheVolume("go-build-validator")).
 		WithEnvVariable("GOMODCACHE", "/go/pkg/mod").
@@ -123,13 +121,10 @@ func ValidateGeneratedMixin(ctx context.Context, client *dagger.Client) error {
 		WithExec([]string{"apt-get", "install", "-y", "git", "build-essential"}) // Add git and build tools
 
 	// Install validation tools (pin versions for consistency)
-	golangciVersion := "v1.61.0"   // Updated pinned version
-	gosecVersion := "v2.21.4"      // Updated pinned version
-	govulncheckVersion := "v1.1.3" // Updated pinned version
 	validator = validator.
-		WithExec([]string{"go", "install", "github.com/golangci/golangci-lint/cmd/golangci-lint@" + golangciVersion}).
-		WithExec([]string{"go", "install", "github.com/securego/gosec/v2/cmd/gosec@" + gosecVersion}).
-		WithExec([]string{"go", "install", "golang.org/x/vuln/cmd/govulncheck@" + govulncheckVersion})
+		WithExec([]string{"go", "install", "github.com/golangci/golangci-lint/cmd/golangci-lint@" + pkg.GolangCILintVersion}).
+		WithExec([]string{"go", "install", "github.com/securego/gosec/v2/cmd/gosec@" + pkg.GosecVersion}).
+		WithExec([]string{"go", "install", "golang.org/x/vuln/cmd/govulncheck@" + pkg.GovulncheckVersion})
 
 	// Mount the built generator binary into the validator container
 	generatorBinary := builder.File(generatorPath)
@@ -295,7 +290,7 @@ func test(ctx context.Context, client *dagger.Client) error {
 	src := projectSource(client)
 
 	// Create a Go container
-	golang := client.Container().From(goImage).
+	golang := client.Container().From(pkg.DefaultGoImage).
 		WithMountedCache("/go/pkg/mod", client.CacheVolume("go-mod")).
 		WithMountedCache("/go/build-cache", client.CacheVolume("go-build")).
 		WithEnvVariable("GOMODCACHE", "/go/pkg/mod").
@@ -303,16 +298,11 @@ func test(ctx context.Context, client *dagger.Client) error {
 		WithWorkdir("/src").
 		WithMountedDirectory("/src", src)
 
-	// Install tools
-	// Define pinned versions
-	gosecVersion := "v2.21.4"      // Updated pinned version
-	govulncheckVersion := "v1.1.3" // Updated pinned version
-	mageVersion := "v1.15.0"       // Current pinned version
-
+	// Install tools with pinned versions from constants
 	golang = golang.
-		WithExec([]string{"go", "install", "github.com/securego/gosec/v2/cmd/gosec@" + gosecVersion}).
-		WithExec([]string{"go", "install", "golang.org/x/vuln/cmd/govulncheck@" + govulncheckVersion}).
-		WithExec([]string{"go", "install", "github.com/magefile/mage@" + mageVersion}) // Install mage
+		WithExec([]string{"go", "install", "github.com/securego/gosec/v2/cmd/gosec@" + pkg.GosecVersion}).
+		WithExec([]string{"go", "install", "golang.org/x/vuln/cmd/govulncheck@" + pkg.GovulncheckVersion}).
+		WithExec([]string{"go", "install", "github.com/magefile/mage@" + pkg.MageVersion}) // Install mage
 
 	// Run linters (using mage target)
 	_, err := golang.WithExec([]string{"mage", "Lint"}).Sync(ctx)
@@ -334,7 +324,7 @@ func build(ctx context.Context, client *dagger.Client, goos, goarch, outputDir s
 	src := projectSource(client)
 
 	// Create a Go container
-	golang := client.Container().From(goImage).
+	golang := client.Container().From(pkg.DefaultGoImage).
 		WithMountedCache("/go/pkg/mod", client.CacheVolume("go-mod")).
 		WithMountedCache("/go/build-cache", client.CacheVolume("go-build")).
 		WithEnvVariable("GOMODCACHE", "/go/pkg/mod").
@@ -381,7 +371,7 @@ func release(ctx context.Context, client *dagger.Client, githubToken string) err
 
 	// Use a container with Go and Git installed
 	// Mount caches and source code
-	goreleaser := client.Container().From(goImage). // Base Go image
+	goreleaser := client.Container().From(pkg.DefaultGoImage). // Base Go image
 							WithMountedCache("/go/pkg/mod", client.CacheVolume("go-mod")).
 							WithMountedCache("/go/build-cache", client.CacheVolume("go-build")).
 							WithEnvVariable("GOMODCACHE", "/go/pkg/mod").
@@ -391,16 +381,11 @@ func release(ctx context.Context, client *dagger.Client, githubToken string) err
 							WithExec([]string{"apt-get", "update"}).
 							WithExec([]string{"apt-get", "install", "-y", "git", "build-essential"}) // Ensure git is present
 
-	// Define pinned versions within function scope
-	goreleaserVersion := "v2.4.1" // Updated pinned version
-	cosignVersion := "v2.4.1"     // Updated pinned version
-	syftVersion := "v1.16.0"      // Updated pinned syft version
-
-	// Install GoReleaser, Cosign, Syft
+	// Install GoReleaser, Cosign, Syft with pinned versions from constants
 	releaserTools := goreleaser.
-		WithExec([]string{"go", "install", "github.com/goreleaser/goreleaser@" + goreleaserVersion}).
-		WithExec([]string{"go", "install", "github.com/sigstore/cosign/v2/cmd/cosign@" + cosignVersion}).
-		WithExec([]string{"go", "install", "github.com/anchore/syft/cmd/syft@" + syftVersion}) // Install syft via go install
+		WithExec([]string{"go", "install", "github.com/goreleaser/goreleaser@" + pkg.GoreleaserVersion}).
+		WithExec([]string{"go", "install", "github.com/sigstore/cosign/v2/cmd/cosign@" + pkg.CosignVersion}).
+		WithExec([]string{"go", "install", "github.com/anchore/syft/cmd/syft@" + pkg.SyftVersion}) // Install syft via go install
 
 	// Run GoReleaser release command
 	// Pass GITHUB_TOKEN as a secret
@@ -425,8 +410,8 @@ func release(ctx context.Context, client *dagger.Client, githubToken string) err
 	fmt.Println("--> Building and pushing Docker images...")
 
 	// Define platforms
-	platforms := []string{"linux/amd64", "linux/arm64"}
-	imageRepo := "ghcr.io/mchorfa/porter-skeletor" // Define image repo base
+	platforms := []string{pkg.ContainerPlatformAMD64, pkg.ContainerPlatformARM64}
+	imageRepo := pkg.DefaultImageRepo // Define image repo base
 	gitTag := os.Getenv("GITHUB_REF_NAME")         // Assumes GITHUB_REF_NAME is set (e.g., v1.2.3)
 	if gitTag == "" {
 		return fmt.Errorf("GITHUB_REF_NAME environment variable not set, cannot determine image tag")

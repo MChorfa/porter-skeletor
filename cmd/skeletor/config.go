@@ -7,9 +7,7 @@ import (
 	"fmt"
 	"io/fs" // Import io/fs
 	"os"
-	"os/exec" // Import os/exec
 	"path/filepath"
-	"runtime" // Import runtime
 	"strings"
 	"text/template"
 )
@@ -214,25 +212,7 @@ var allowedHookCommands = map[string]bool{
 	// Add other safe commands here if needed, e.g., "echo", "mage"
 }
 
-// Helper function to create OS-specific commands, checking against an allow-list
-func createCommand(name string, args ...string) *exec.Cmd {
-	// Check if the command is allowed
-	if !allowedHookCommands[name] {
-		// Return a command that will error out immediately
-		// This prevents execution of arbitrary commands from templates
-		// We use "false" which is a standard shell utility that just exits with status 1
-		fmt.Fprintf(os.Stderr, "Error: Hook command '%s' is not allowed.\n", name)
-		return exec.Command("false") // "false" command always fails
-	}
-
-	// Handle potential issue with 'go' command on windows needing cmd /c
-	if runtime.GOOS == "windows" && (name == "git" || name == "go") {
-		// #nosec G204 -- Command is restricted by allow-list, args come from trusted template or user input
-		return exec.Command("cmd", append([]string{"/c", name}, args...)...)
-	}
-	// #nosec G204 -- Command is restricted by allow-list, args come from trusted template or user input
-	return exec.Command(name, args...)
-}
+// Note: createCommand function moved to security.go for centralized security handling
 
 // Removed duplicate buildTemplateData function. The correct one is in main.go.
 

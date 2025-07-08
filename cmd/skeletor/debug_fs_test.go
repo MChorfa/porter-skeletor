@@ -108,7 +108,8 @@ func TestEmbeddedFilesystem(t *testing.T) {
 		
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				destPath, skip := calculateDestPath(tt.originalPath, tt.templateRoot, []string{})
+				pathCalc := NewPathCalculator(tt.templateRoot, []string{})
+				destPath, skip := pathCalc.CalculateDestPath(tt.originalPath)
 				assert.Equal(t, tt.expected, destPath)
 				assert.Equal(t, tt.shouldSkip, skip)
 			})

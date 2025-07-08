@@ -39,7 +39,8 @@ func TestCreateMixinDebug(t *testing.T) {
 			}
 
 			// Calculate destination path and check if the file/dir should be skipped
-			destRelPath, skip := calculateDestPath(path, "template", config.Ignore)
+			pathCalc := NewPathCalculator("template", config.Ignore)
+			destRelPath, skip := pathCalc.CalculateDestPath(path)
 			t.Logf("Path: %s -> destRelPath: %s, skip: %v", path, destRelPath, skip)
 
 			if skip {
@@ -52,7 +53,8 @@ func TestCreateMixinDebug(t *testing.T) {
 			}
 
 			// Determine the actual source path and file info, handling conditional logic
-			sourcePath, info, skip, err := determineSourcePath(pkg.MixinTemplateFS, path, destRelPath, "template", config.ConditionalPaths, data)
+			pathResolver := NewConditionalPathResolver(pkg.MixinTemplateFS, "template", config.ConditionalPaths)
+			sourcePath, info, skip, err := pathResolver.ResolveSourcePath(path, destRelPath, data)
 			if err != nil {
 				t.Logf("  Error in determineSourcePath for %s: %v", path, err)
 				return err
@@ -66,7 +68,8 @@ func TestCreateMixinDebug(t *testing.T) {
 			}
 
 			// Process the final destination path using template data
-			finalDestPath, err := processDestPath(destRelPath, "./debug-test", data)
+			destProcessor := NewDestPathProcessor("./debug-test")
+			finalDestPath, err := destProcessor.ProcessDestPath(destRelPath, data)
 			if err != nil {
 				t.Logf("  Error in processDestPath for %s: %v", destRelPath, err)
 				return err
